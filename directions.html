@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Directions · NearMe</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+    body { height: 100vh; display: flex; flex-direction: column; background: #f8f9fa; }
+    .top-bar {
+      background: #1a73e8; color: #fff; padding: 12px 16px;
+      display: flex; align-items: center; gap: 12px; z-index: 1000;
+    }
+    .back-btn {
+      background: rgba(255,255,255,0.2); border: none; color: #fff;
+      padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 14px;
+    }
+    #map { flex: 1; width: 100%; }
+    .bottom-panel {
+      background: #fff; padding: 16px; border-top: 1px solid #ddd;
+      box-shadow: 0 -2px 10px rgba(0,0,0,0.08); z-index: 1000;
+    }
+    .info-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+    .eta { font-size: 18px; font-weight: 700; color: #188038; }
+    .dist { font-size: 14px; color: #5f6368; }
+    .step-box {
+      background: #e8f0fe; color: #174ea6; padding: 10px 12px;
+      border-radius: 8px; font-size: 15px; font-weight: 600; margin-bottom: 12px;
+    }
+    .btn-row { display: flex; gap: 10px; }
+    button.start-btn {
+      flex: 1; background: #1a73e8; color: #fff; border: none;
+      padding: 12px; border-radius: 8px; font-size: 16px; font-weight: 600; cursor: pointer;
+    }
+    button.stop-btn {
+      flex: 1; background: #d93025; color: #fff; border: none;
+      padding: 12px; border-radius: 8px; font-size: 16px; font-weight: 600; cursor: pointer; display: none;
+    }
+  </style>
+</head>
+<body>
+
+  <div class="top-bar">
+    <button class="back-btn" onclick="history.back()">← Back</button>
+    <div id="dest-title" style="font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">Directions</div>
+  </div>
+
+  <div id="map"></div>
+
+  <div class="bottom-panel">
+    <div class="info-row">
+      <div class="eta" id="eta-text">Route nikal rahe hain...</div>
+      <div class="dist" id="dist-text"></div>
+    </div>
+    <div class="step-box" id="next-step">Start button dabaiye live navigation shuru karne ke liye.</div>
+    <div class="btn-row">
+      <button class="start-btn" id="startBtn" onclick="startNavigation()">▶ Start</button>
+      <button class="stop-btn" id="stopBtn" onclick="stopNavigation()">■ Stop</button>
+    </div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const fromLat = parseFloat(params.get("from_lat"));
+    const fromLng = parseFloat(params.get("from_lng"));
+    const toLat = parseFloat(params.get("to_lat"));
+    const toLng = parseFloat(params.get("to_lng"));
+    const destName = params.get("name") || "Destination";
+
+    document.getElementById("dest-title").innerText = destName;
+
+    const map = L.map("map").setView([fromLat, fromLng], 15);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: "© OpenStreetMap"
+    }).addTo(map);
+
+    let userMarker = L.circleMarker([fromLat, fromLng], {
+      radius: 9, fillColor: "#1a73e8", color: "#fff", weight: 3, fillOpacity: 1
+    }).addTo(map).bindPopup("Aap yahan hain");
+
+    L.marker([toLat, toLng]).addTo(map).bindPopup(destName);
+
+    let routeLine = null;
+    let routeSteps = [];
+    let currentStepIndex = 0;
+    let watchId = null;
+
+    function speak(text) {
+      if ("speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+        const msg = new SpeechSynthesisUtterance(text);
+        msg.lang = "en-IN";
+        window.speechSynthesis.speak(msg);
+      }
+    }
+
+    async function loadRoute(lat1, lng1, lat2, lng2) {
+      const url = `https://router.project-osrm.org/route/v1/driving/${lng1},${lat1};${lng2},${lat2}?overview=full&geometries=geojson&steps=true`;
+      try {
+        const res = await fetch(url);
+        const data = await res.json();
+        if (!data.routes || !data.routes.length) return;
+
+        const route = data.routes[0];
+        const coords = route.geometry.coordinates.map(c => [c[1], c[0]]);
+
+        if (routeLine) map.removeLayer(routeLine);
+        routeLine = L.polyline(coords, { color: "#1a73e8", weight: 5 }).addTo(map);
+        map.fitBounds(routeLine.getBounds(), { padding: [40, 40] });
+
+        const km = (route.distance / 1000).toFixed(2);
+        const mins = Math.max(1, Math.round(route.duration / 60));
+        document.getElementById("eta-text").innerText = `${mins} min`;
+        document.getElementById("dist-text").innerText = `${km} km`;
+
+        routeSteps = route.legs[0].steps;
+        currentStepIndex = 0;
+      } catch (err) {
+        document.getElementById("eta-text").innerText = "Route load nahi hua";
+      }
+    }
+
+    function formatInstruction(step) {
+      const type = step.maneuver.type || "go";
+      const mod = step.maneuver.modifier ? ` ${step.maneuver.modifier}` : "";
+      const road = step.name ? ` onto ${step.name}` : "";
+      const dist = step.distance > 10 ? ` (${Math.round(step.distance)} m)` : "";
+      if (type === "arrive") return `Aap ${destName} pahunch gaye hain.`;
+      if (type === "depart") return `Seedha aage badhein${road}${dist}`;
+      return `${type}${mod}${road}${dist}`;
+    }
+
+    function getDistanceMeters(lat1, lon1, lat2, lon2) {
+      const R = 6371000;
+      const dLat = (lat2 - lat1) * Math.PI / 180;
+      const dLon = (lon2 - lon1) * Math.PI / 180;
+      const a = Math.sin(dLat/2)**2 + Math.cos(lat1*Math.PI/180)*Math.cos(lat2*Math.PI/180)*Math.sin(dLon/2)**2;
+      return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+
+    function startNavigation() {
+      if (!routeSteps.length) {
+        document.getElementById("next-step").innerText = "Route taiyar hone ka intezar karein...";
+        return;
+      }
+
+      document.getElementById("startBtn").style.display = "none";
+      document.getElementById("stopBtn").style.display = "block";
+
+      const firstText = formatInstruction(routeSteps[0]);
+      document.getElementById("next-step").innerText = firstText;
+      speak(`Navigation started. ${firstText}`);
+      map.setView(userMarker.getLatLng(), 17);
+
+      if (navigator.geolocation) {
+        watchId = navigator.geolocation.watchPosition(
+          (pos) => {
+            const uLat = pos.coords.latitude;
+            const uLng = pos.coords.longitude;
+            userMarker.setLatLng([uLat, uLng]);
+            map.setView([uLat, uLng], 17);
+
+            const step = routeSteps[currentStepIndex];
+            if (step) {
+              const [sLng, sLat] = step.maneuver.location;
+              const d = getDistanceMeters(uLat, uLng, sLat, sLng);
+              if (d < 30 && currentStepIndex < routeSteps.length - 1) {
+                currentStepIndex++;
+                const nextText = formatInstruction(routeSteps[currentStepIndex]);
+                document.getElementById("next-step").innerText = nextText;
+                speak(nextText);
+              }
+            }
+          },
+          () => {
+            document.getElementById("next-step").innerText = "Location permission allow karein live tracking ke liye.";
+          },
+          { enableHighAccuracy: true, maximumAge: 1000 }
+        );
+      }
+    }
+
+    function stopNavigation() {
+      if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+      window.speechSynthesis.cancel();
+      document.getElementById("stopBtn").style.display = "none";
+      document.getElementById("startBtn").style.display = "block";
+      document.getElementById("next-step").innerText = "Navigation rok diya gaya hai.";
+    }
+
+    loadRoute(fromLat, fromLng, toLat, toLng);
+  </script>
+</body>
+</html>
